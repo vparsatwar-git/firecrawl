@@ -14,6 +14,7 @@ export type FeedbackInput = {
   tags?: string[];
   note?: string;
   valuableSources?: Array<{ url: string; reason?: string }>;
+  valuableResultPositions?: number[];
   missingContent?: Array<{ topic: string; description?: string }>;
   querySuggestions?: string;
   url?: string;
@@ -32,6 +33,8 @@ export type FeedbackJobRow = {
   created_at: string;
   is_successful: boolean | null;
   options: unknown;
+  /** Total results returned by the job (search only; combined across web/news/images). */
+  num_results?: number | null;
 };
 
 export type FeedbackRecordOptions = {

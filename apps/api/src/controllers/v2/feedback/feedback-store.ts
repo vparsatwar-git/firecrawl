@@ -15,6 +15,58 @@ type ExistingFeedback = {
   credits_refunded: number | null;
 };
 
+type ValuableResultDocument = {
+  documentId: string;
+  searchId: string;
+  resultType: "web";
+  resultIndex: number;
+  position: number;
+  source: "position";
+};
+
+function searchFeedbackResultDocumentId(
+  searchId: string,
+  resultType: ValuableResultDocument["resultType"],
+  resultIndex: number,
+): string {
+  return `search:${searchId}:${resultType}:${resultIndex}`;
+}
+
+function valuableResultDocuments(
+  job: FeedbackJobRow,
+  positions: number[] | undefined,
+): ValuableResultDocument[] {
+  if (job.endpoint !== "search" || !positions?.length) return [];
+
+  // num_results counts web+news+images combined, so this is an upper bound
+  // rather than an exact web-result count — but it still rejects hallucinated
+  // positions, which would otherwise become false-positive relevance labels.
+  const maxPosition =
+    typeof job.num_results === "number" && job.num_results > 0
+      ? job.num_results
+      : null;
+
+  const seenPositions = new Set<number>();
+  return positions.flatMap(position => {
+    if (!Number.isInteger(position) || position <= 0) return [];
+    if (maxPosition !== null && position > maxPosition) return [];
+    if (seenPositions.has(position)) return [];
+    seenPositions.add(position);
+
+    const resultIndex = position - 1;
+    return [
+      {
+        documentId: searchFeedbackResultDocumentId(job.id, "web", resultIndex),
+        searchId: job.id,
+        resultType: "web" as const,
+        resultIndex,
+        position,
+        source: "position" as const,
+      },
+    ];
+  });
+}
+
 const JOB_TABLES = {
   search: schema.searches,
   scrape: schema.scrapes,
@@ -24,12 +76,21 @@ const JOB_TABLES = {
 
 function feedbackMetadata(
   options: FeedbackRecordOptions,
+  valuableResultDocs: ValuableResultDocument[],
 ): Record<string, unknown> {
   return {
     ...(options.feedback.metadata ?? {}),
     ...(options.feedback.url ? { url: options.feedback.url } : {}),
     ...(options.feedback.pageNumbers
       ? { pageNumbers: options.feedback.pageNumbers }
+      : {}),
+    ...(valuableResultDocs.length > 0
+      ? {
+          valuableResultPositions: valuableResultDocs.map(doc => doc.position),
+          valuableResultDocumentIds: valuableResultDocs.map(
+            doc => doc.documentId,
+          ),
+        }
       : {}),
   };
 }
@@ -49,6 +110,7 @@ export async function lookupFeedbackJob(
       created_at: table.created_at,
       options: table.options,
       ...(endpoint === "map" ? {} : { is_successful: table.is_successful }),
+      ...(endpoint === "search" ? { num_results: table.num_results } : {}),
     })
     .from(table)
     .where(and(eq(table.id, jobId), eq(table.team_id, dbTeamId)))
@@ -65,6 +127,7 @@ export async function lookupFeedbackJob(
     created_at: row.created_at,
     is_successful: endpoint === "map" ? true : (row.is_successful ?? null),
     options: row.options ?? null,
+    num_results: endpoint === "search" ? (row.num_results ?? null) : null,
   };
 }
 
@@ -76,6 +139,15 @@ export async function insertFeedback(params: {
   apiKeyId?: number | null;
 }): Promise<DbError | null> {
   const { feedbackId, options, job, dbTeamId, apiKeyId } = params;
+  const valuableResultDocs = valuableResultDocuments(
+    job,
+    options.feedback.valuableResultPositions,
+  );
+  const valuableSources = [
+    ...(options.feedback.valuableSources ?? []),
+    ...valuableResultDocs,
+  ];
+
   try {
     await db.insert(schema.search_feedback).values({
       id: feedbackId,
@@ -90,10 +162,10 @@ export async function insertFeedback(params: {
       issue_types: options.feedback.issues ?? [],
       tags: options.feedback.tags ?? [],
       comment: options.feedback.note ?? null,
-      valuable_sources: options.feedback.valuableSources ?? [],
+      valuable_sources: valuableSources,
       missing_content: options.feedback.missingContent ?? [],
       query_suggestions: options.feedback.querySuggestions ?? null,
-      metadata: feedbackMetadata(options),
+      metadata: feedbackMetadata(options, valuableResultDocs),
       job_status: job.is_successful === false ? "failed" : "completed",
       credits_billed: job.credits_cost ?? 0,
       credits_refunded: 0,
